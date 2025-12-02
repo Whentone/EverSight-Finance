@@ -1,0 +1,154 @@
+import requests
+from pathlib import Path
+import time
+
+# ---------------- CONFIGURATION ---------------- #
+DOWNLOAD_DIR = Path("./amf_downloads")
+DOWNLOAD_DIR.mkdir(exist_ok=True)
+
+ISINS = ["FR0012757854", "FR0012882389", "FR0000064271"] # à adapter
+PAGE_SIZE = 50
+WAIT_BETWEEN_REQUESTS = 1
+START_DATE = "2025-07-01"  # Format: YYYY-MM-DD - Documents à partir de cette date
+INFORMATION_DEPOSEE = ["001007", "001008", "002002", "005002", "005003", "002003", "002008", "003000", "004000"] # se référer à la documentation LOV
+
+BASE_URL = "https://info-financiere.gouv.fr/api/explore/v2.1/catalog/datasets/flux-amf-new-prod/records"
+# ------------------------------------------------ #
+
+codes_list = "(" + ",".join([f"'{code}'" for code in INFORMATION_DEPOSEE]) + ")"
+
+def fetch_publications(isin, offset=0):
+    """
+    Récupère les publications pour un ISIN via l'API officielle.
+    """
+    # Filtrer par ISIN, date ET type de document (Documents financiers périodiques)
+    params = {
+        "where": f"identificationsociete_iso_cd_isi='{isin}' AND informationdeposee_inf_dat_emt >= '{START_DATE}' AND informationdeposee_inf_stp_inf IN {codes_list}", 
+        "limit": PAGE_SIZE,
+        "offset": offset,
+        "order_by": "informationdeposee_inf_dat_emt DESC"  # Plus récents en premier
+    }
+    
+    try:
+        r = requests.get(BASE_URL, params=params, timeout=30)
+        r.raise_for_status()
+        data = r.json()
+        
+        # Debug: afficher la structure de la première réponse
+        if offset == 0 and data.get("results"):
+            print(f"[DEBUG] Structure du premier enregistrement:")
+            print(f"  Clés disponibles: {list(data['results'][0].keys())}")
+        
+        return data.get("results", [])
+    except requests.HTTPError as e:
+        print(f"[ERROR] HTTP {e.response.status_code} pour {isin}")
+        print(f"  Response: {e.response.text[:200]}")
+        return []
+    except Exception as e:
+        print(f"[ERROR] {e} pour {isin}")
+        return []
+
+
+def download_pdf(record):
+    """
+    Télécharge le PDF et le sauvegarde dans un sous-dossier dédié à l'entreprise.
+    """
+    url = record.get("url_de_recuperation")
+    filename_original = record.get("fichierdecontenu_inf_fic_nom")
+
+    emetteur = record.get("identificationsociete_iso_nom_soc", "inconnu")
+    date_pub = record.get("informationdeposee_inf_dat_emt", "inconnue")
+    type_doc = record.get("sous_type_d_information", "document")
+
+    # Nettoyer le nom de l'entreprise pour le dossier
+    emetteur_clean = emetteur.replace(" ", "_").replace("/", "_").replace("\\", "_").replace("'", "").replace(":", "-")
+
+    # Créer le sous-dossier pour l'entreprise
+    emetteur_dir = DOWNLOAD_DIR / emetteur_clean
+    emetteur_dir.mkdir(exist_ok=True)  # Crée le dossier s'il n'existe pas
+
+    # Nettoyer le nom de fichier
+    date_simple = date_pub.split("T")[0] if "T" in date_pub else date_pub
+    custom_filename = f"{emetteur_clean}_{date_simple}_{type_doc.replace(' ', '_')}.pdf"
+    safe_filename = custom_filename.replace("/", "_").replace("\\", "_").replace(":", "-")
+
+    file_path = emetteur_dir / safe_filename
+
+    if not url:
+        print(f"[SKIP] URL manquante pour {emetteur}")
+        return None
+
+    if file_path.exists():
+        print(f"[SKIP] {safe_filename} déjà téléchargé")
+        return file_path
+
+    try:
+        print(f"[DOWNLOAD] Tentative de téléchargement: {safe_filename}")
+        print(f"  URL: {url}")
+
+        r = requests.get(url, stream=True, timeout=30)
+        r.raise_for_status()
+
+        content_type = r.headers.get("Content-Type", "")
+        if "pdf" not in content_type.lower() and "octet-stream" not in content_type.lower():
+            print(f"[WARNING] Content-Type inattendu: {content_type}")
+
+        with open(file_path, "wb") as f:
+            for chunk in r.iter_content(chunk_size=8192):
+                f.write(chunk)
+
+        file_size = file_path.stat().st_size
+        print(f"[OK] {safe_filename} téléchargé dans {emetteur_dir.name}/ ({file_size / 1024:.1f} KB)")
+        return file_path
+
+    except Exception as e:
+        print(f"[ERROR] Échec du téléchargement {safe_filename}: {e}")
+        if file_path.exists():
+            file_path.unlink()
+        return None
+
+def main():
+    for isin in ISINS:
+        print(f"\n{'='*60}")
+        print(f"=== Vérification AMF pour ISIN : {isin} ===")
+        print(f"{'='*60}")
+        
+        offset = 0
+        all_records = []
+        
+        while True:
+            records = fetch_publications(isin, offset)
+            if not records:
+                break
+            
+            all_records.extend(records)
+            
+            if len(records) < PAGE_SIZE:
+                break
+                
+            offset += PAGE_SIZE
+            time.sleep(WAIT_BETWEEN_REQUESTS)
+        
+        if not all_records:
+            print(f"[INFO] Aucune publication trouvée pour {isin}")
+            continue
+        
+        print(f"\n[INFO] {len(all_records)} publications trouvées pour {isin}")
+        
+        downloaded = 0
+        for i, record in enumerate(all_records, 1):
+            print(f"\n[{i}/{len(all_records)}] ", end="")
+            result = download_pdf(record)
+            if result:
+                downloaded += 1
+            time.sleep(WAIT_BETWEEN_REQUESTS)
+        
+        print(f"\n[RÉSUMÉ] {downloaded}/{len(all_records)} fichiers téléchargés pour {isin}")
+    
+    print(f"\n{'='*60}")
+    print(f"[FIN] Tous les téléchargements terminés")
+    print(f"[FIN] Dossier: {DOWNLOAD_DIR.absolute()}")
+    print(f"{'='*60}")
+
+if __name__ == "__main__":
+    main()
